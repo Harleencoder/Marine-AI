@@ -3,3 +3,4 @@ pymongo[srv]
 google-genai
 elevenlabs
 python-dotenv
+plotly
