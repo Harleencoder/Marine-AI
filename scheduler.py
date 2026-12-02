@@ -8,7 +8,8 @@ from database import tasks_collection
 from calleragent import (
     execute_pending_calls,
     fetch_conversation_status,
-    next_allowed_time
+    next_allowed_time,
+    now_ist
 )
 
 from transcript_analyzer import (
