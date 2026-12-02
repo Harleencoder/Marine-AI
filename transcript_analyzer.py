@@ -9,7 +9,8 @@ from pymongo import ReturnDocument
 
 from config import gemini_client, GEMINI_MODEL
 from database import tasks_collection
-from calleragent import next_allowed_time
+from calleragent import next_allowed_time, now_ist
+from zoneinfo import ZoneInfo
 
 
 # =========================================
@@ -66,7 +67,7 @@ def analyze_transcript(task):
         for index, message in enumerate(transcript)
     )
 
-    now = datetime.now()
+    now = now_ist()
 
     call_time = (
         task.get("call_ended_at")
@@ -285,7 +286,7 @@ def parse_local_time(value):
     try:
         result = value if isinstance(value, datetime) else datetime.fromisoformat(value)
         if result.tzinfo is not None:
-            result = result.astimezone().replace(tzinfo=None)
+            result = result.astimezone(ZoneInfo("Asia/Kolkata")).replace(tzinfo=None)
         return result
     except (ValueError, TypeError):
         return None
@@ -308,11 +309,11 @@ def validate_followup_time(value):
         if followup.tzinfo is not None:
 
             followup = (
-                followup.astimezone()
+                followup.astimezone(ZoneInfo("Asia/Kolkata"))
                 .replace(tzinfo=None)
             )
 
-        if followup <= datetime.now():
+        if followup <= now_ist():
 
             return None
 
@@ -339,7 +340,7 @@ def prepare_task_update(task, analysis):
 
     current_status = task.get("status", "pending")
 
-    now = datetime.now()
+    now = now_ist()
 
     fields = {
 
@@ -560,7 +561,7 @@ def process_pending_analyses():
 
                     "communication_status": "analyzing",
 
-                    "analysis_started_at": datetime.now()
+                    "analysis_started_at": now_ist()
                 }
             },
 
@@ -637,7 +638,7 @@ def process_pending_analyses():
                 "followup_consent": fields.get("followup_consent"),
                 "delay_risk": fields.get("delay_risk"),
 
-                "analyzed_at": datetime.now()
+                "analyzed_at": now_ist()
             }
 
             # Update MongoDB

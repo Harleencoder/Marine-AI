@@ -5,7 +5,8 @@ from datetime import datetime
 
 from calleragent import (
     execute_pending_calls,
-    fetch_conversation_status
+    fetch_conversation_status,
+    now_ist
 )
 
 from database import tasks_collection
@@ -62,7 +63,7 @@ def is_eligible(task):
             next_call is None
             or (
                 isinstance(next_call, datetime)
-                and next_call <= datetime.now()
+                and next_call <= now_ist()
             )
         )
     )
@@ -222,7 +223,7 @@ def display_call(task, historical=False):
             st.caption("Expected completion: " + format_date(task["expected_completion_at"]))
             expected, deadline = task.get("expected_completion_at"), task.get("deadline")
             if not historical and task_status in ("pending", "assigned", "in_progress") and isinstance(expected, datetime) and isinstance(deadline, datetime):
-                if deadline < datetime.now():
+                if deadline < now_ist():
                     st.warning("Deadline overdue")
                 elif expected > deadline:
                     st.warning("Delay risk: expected completion exceeds deadline")

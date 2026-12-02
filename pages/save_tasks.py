@@ -3,6 +3,7 @@ import streamlit as st
 from html import escape
 from collections import Counter
 from datetime import datetime, timedelta, time
+from calleragent import now_ist
 
 from aiagent_tasks import (
     list_tasks,
@@ -54,7 +55,7 @@ def display_communication_status(task):
 def is_overdue(task):
     deadline = task.get("deadline")
     return (isinstance(deadline, datetime)
-            and deadline < datetime.now()
+            and deadline < now_ist()
             and display_task_status(task) in {
                 "pending", "assigned", "in_progress", "calling", "failed"
             })
@@ -352,10 +353,10 @@ def manual_task_form():
             deadline_date = st.date_input(
                 "Deadline Date",
                 value=(
-                    datetime.now().date()
+                    now_ist().date()
                     + timedelta(days=1)
                 ),
-                min_value=datetime.now().date(),
+                min_value=now_ist().date(),
                 on_change=reset_authorization,
                 key="manual_deadline_date"
             )
@@ -405,7 +406,7 @@ def manual_task_form():
 
                     call_date = st.date_input(
                         "Call Date",
-                        min_value=datetime.now().date(),
+                        min_value=now_ist().date(),
                         on_change=reset_authorization,
                         key="manual_call_date"
                     )

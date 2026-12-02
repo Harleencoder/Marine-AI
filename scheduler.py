@@ -48,7 +48,7 @@ def get_due_calls():
         },
 
         "next_call_at": {
-            "$lte": datetime.now(),
+            "$lte": now_ist(),
             "$type": "date"
         }
     }))
@@ -60,7 +60,7 @@ def get_due_calls():
 
 def run_cycle(live=False):
 
-    now = datetime.now()
+    now = now_ist()
 
     print("\n" + "-" * 50)
 
@@ -139,7 +139,7 @@ def run_cycle(live=False):
 
     # Check calling hours
 
-    now = datetime.now()
+    now = now_ist()
 
     allowed_time = next_allowed_time(now)
 

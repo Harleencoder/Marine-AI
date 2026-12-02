@@ -1,5 +1,6 @@
 
 import datetime
+from zoneinfo import ZoneInfo
 import re
 
 from bson import ObjectId
@@ -19,6 +20,10 @@ CALL_START_HOUR = 9
 CALL_END_HOUR = 20
 
 ACTIVE = ['pending', 'assigned', 'in_progress']
+def now_ist():
+    return datetime.datetime.now(
+        ZoneInfo("Asia/Kolkata")
+    ).replace(tzinfo=None)
 
 
 # =========================================================
@@ -174,7 +179,7 @@ def execute_pending_calls(
 
     for task_id in ids:
 
-        now = datetime.datetime.now()
+        now = now_ist()
 
         if next_allowed_time(now) != now:
             results.append(
@@ -371,7 +376,7 @@ def execute_pending_calls(
                 {
                     '$set': {
                         'conversation_id': cid,
-                        'called_at': datetime.datetime.now(),
+                        'called_at': now_ist(),
                         'call_type': call_type
                     }
                 }
@@ -475,7 +480,7 @@ def is_missed_call(conversation):
 def fetch_conversation_status():
 
     results = []
-    now = datetime.datetime.now()
+    now = now_ist()
 
     # Interrupted operations must not be repeated automatically.
 
@@ -544,7 +549,7 @@ def fetch_conversation_status():
 
             if conversation.status not in ['done', 'failed']:
                 started = task.get('called_at') or task.get('call_claimed_at')
-                checked = datetime.datetime.now()
+                checked = now_ist()
                 if (isinstance(started, datetime.datetime)
                         and checked - started >= datetime.timedelta(minutes=15)):
                     error = ('Provider outcome unresolved after 15 minutes. '
@@ -596,7 +601,7 @@ def fetch_conversation_status():
                 for message in transcript
             )
 
-            ended = datetime.datetime.now()
+            ended = now_ist()
 
             status = (
                 'pending'

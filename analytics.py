@@ -2,6 +2,7 @@
 from __future__ import annotations
 from datetime import datetime, timedelta
 from database import contacts_collection, tasks_collection
+from calleragent import now_ist
 
 
 def _count_tasks(filter_query):
@@ -13,7 +14,7 @@ def _list_tasks(filter_query):
 
 
 def _start_of_today():
-    return datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
+    return now_ist().replace(hour=0, minute=0, second=0, microsecond=0)
 
 
 def _start_of_tomorrow():
@@ -42,7 +43,7 @@ def _upcoming():
 
 
 def _overdue():
-    return _and(OPEN, {'deadline': {'$type': 'date', '$lt': datetime.now()}})
+    return _and(OPEN, {'deadline': {'$type': 'date', '$lt': now_ist()}})
 
 
 def _contact_missing():
@@ -134,7 +135,7 @@ def dashboard_stats():
 
 def predictive_insights():
     """Read-only assessment of recorded commitments, not a prediction model."""
-    now = datetime.now()
+    now = now_ist()
     active = list(tasks_collection.find({'status': {'$in': ['pending', 'assigned', 'in_progress']}}, {'title': 1, 'name': 1, 'deadline': 1, 'expected_completion_at': 1, 'communication_status': 1, 'priority': 1, 'status': 1}))
     commitments, attention = [], []
     counts = dict(at_risk=0, on_track=0, overdue=0, not_assessed=0)

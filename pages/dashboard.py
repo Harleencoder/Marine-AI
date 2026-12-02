@@ -4,7 +4,7 @@ import base64
 
 from datetime import datetime
 from analytics import dashboard_stats, contact_insights, predictive_insights
-from calleragent import fetch_conversation_status
+from calleragent import fetch_conversation_status, now_ist
 
 
 # ==================================================
@@ -728,7 +728,7 @@ def page_dashboard():
 
     stats = dashboard_stats()
 
-    today = datetime.now().strftime(
+    today = now_ist().strftime(
         "%A, %d %B %Y"
     )
 

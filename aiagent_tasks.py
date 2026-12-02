@@ -3,7 +3,8 @@ from analytics import retrieve_tasks
 from config import gemini_client, GEMINI_MODEL
 from google.genai import types
 from datetime import datetime, timedelta
-from calleragent import next_allowed_time
+from calleragent import next_allowed_time, now_ist
+from zoneinfo import ZoneInfo
 
 
 # =========================================
@@ -37,7 +38,9 @@ def parse_datetime(value):
         result = datetime.fromisoformat(value)
 
     if result.tzinfo is not None:
-        result = result.astimezone().replace(tzinfo=None)
+        result = result.astimezone(
+            ZoneInfo("Asia/Kolkata")
+        ).replace(tzinfo=None)
 
     return result
 
@@ -63,7 +66,7 @@ def save_task(task, *, authorize_call=False, call_now=False):
     if priority not in PRIORITIES:
         return "Invalid priority."
 
-    now = datetime.now()
+    now = now_ist()
 
     try:
 
@@ -251,7 +254,7 @@ def update_task(title, updated_fields):
 
         deadline = fields["deadline"]
 
-        if deadline and deadline <= datetime.now():
+        if deadline and deadline <= now_ist():
             return "The deadline must be in the future."
 
         next_call = task.get("next_call_at")
@@ -391,7 +394,7 @@ def fetch_tasks(
 
         condition["action"] = action.lower()
 
-    now = datetime.now()
+    now = now_ist()
 
     today = now.replace(
         hour=0,
@@ -635,7 +638,7 @@ def agentic_save(input_list):
 
     user_text = input_list[-1]["content"]
 
-    now = datetime.now()
+    now = now_ist()
 
     instructions = f"""
 You are Marine Task Intelligence.
