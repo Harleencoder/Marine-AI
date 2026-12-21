@@ -2,319 +2,103 @@ from database import contacts_collection
 from config import gemini_client, GEMINI_MODEL
 from google.genai import types
 
-import datetime
 import re
 
 
-# =========================================
-# CONTACT NORMALIZATION
-# =========================================
+from contact_logic import (
+    normalize_name, normalize_phone, normalize_employee_id, normalize_email,
+    get_phone, contact_label
+)
+from contact_store import insert_contact, duplicate_phone
 
-def normalize_name(name):
-    return " ".join(name.strip().lower().split())
-
-
-def normalize_phone(phone):
-
-    phone = re.sub(r"[\s\-()]", "", str(phone))
-
-    if phone.startswith("00"):
-        phone = "+" + phone[2:]
-
-    elif re.fullmatch(r"[0-9]{10}", phone):
-        phone = "+91" + phone
-
-    elif re.fullmatch(r"91[0-9]{10}", phone):
-        phone = "+" + phone
-
-    if not re.fullmatch(r"\+[1-9][0-9]{7,14}", phone):
-        raise ValueError(
-            "Please provide a valid phone number "
-            "with its country code."
-        )
-
-    return phone
-
-
-def get_phone(contact):
-    return contact.get("phone_no") or contact.get("phone", "")
-
-
-# =========================================
-# SAVE CONTACT
-# =========================================
 
 def save_contact(contact):
-
-    name = normalize_name(contact.get("name", ""))
-
-    if not name:
-        return "Please provide a contact name."
-
     try:
-        phone = normalize_phone(
-            contact.get("phone_no") or contact.get("phone", "")
-        )
-
+        saved = insert_contact(contacts_collection, contact)
     except ValueError as error:
         return str(error)
-
-    existing = contacts_collection.find_one({
-        "name": name
-    })
-
-    if existing:
-        return (
-            f"A contact named **{name.title()}** already exists. "
-            "Please update the existing contact instead."
-        )
-
-    existing_phone = contacts_collection.find_one({
-        "$or": [
-            {"phone_no": phone},
-            {"phone": phone}
-        ]
-    })
-
-    if existing_phone:
-        return "This phone number is already saved."
-
-    document = {
-        "name": name,
-        "phone_no": phone,
-        "created_at": datetime.datetime.now()
-    }
-
-    contacts_collection.insert_one(document)
-
     return (
         "**Contact Saved Successfully**\n\n"
-        f"**Name:** {name.title()}\n\n"
-        f"**Phone:** {phone}"
+        f"**Employee ID:** {saved['employee_id']}\n\n"
+        f"**Name:** {saved['name'].title()}\n\n"
+        f"**Phone:** {saved['phone_no']}\n\n"
+        f"**Email:** {saved['email'] or 'Not provided'}"
     )
 
 
-# =========================================
-# UPDATE CONTACT
-# =========================================
-
-def update_contact(name, updated_fields):
-
-    name = normalize_name(name)
-
-    contact = contacts_collection.find_one({
-        "name": name
-    })
-
-    if not contact:
-        return f"No contact found named **{name.title()}**."
-
-    fields = {}
-
+def update_contact(employee_id, updated_fields):
     try:
-
-        if "phone" in updated_fields:
-            fields["phone_no"] = normalize_phone(
-                updated_fields["phone"]
-            )
-
-        elif "phone_no" in updated_fields:
-            fields["phone_no"] = normalize_phone(
-                updated_fields["phone_no"]
-            )
-
+        employee_id = normalize_employee_id(employee_id)
+        contact = contacts_collection.find_one({"employee_id": employee_id})
+        if not contact:
+            return f"No contact found for Employee ID {employee_id}."
+        if set(updated_fields) - {"name", "phone", "phone_no", "email"}:
+            return "Employee ID cannot be changed. Only name, phone and email can be updated."
+        fields = {}
         if "name" in updated_fields:
-
-            new_name = normalize_name(
-                updated_fields["name"]
-            )
-
-            if not new_name:
+            fields["name"] = normalize_name(updated_fields["name"])
+            if not fields["name"]:
                 return "Contact name cannot be empty."
-
-            duplicate = contacts_collection.find_one({
-                "name": new_name,
-                "_id": {"$ne": contact["_id"]}
-            })
-
-            if duplicate:
-                return "A contact with this name already exists."
-
-            fields["name"] = new_name
-
+        if "phone" in updated_fields or "phone_no" in updated_fields:
+            fields["phone_no"] = normalize_phone(updated_fields.get("phone", updated_fields.get("phone_no")))
+            if duplicate_phone(contacts_collection, fields["phone_no"], contact["_id"]):
+                return "This phone number belongs to another contact."
         if "email" in updated_fields:
-            fields["email"] = updated_fields["email"].strip()
-
+            fields["email"] = normalize_email(updated_fields["email"])
     except ValueError as error:
         return str(error)
-
     if not fields:
         return "Please specify the information to update."
-
+    update = {"$set": fields}
     if "phone_no" in fields:
-
-        duplicate_phone = contacts_collection.find_one({
-            "phone_no": fields["phone_no"],
-            "_id": {"$ne": contact["_id"]}
-        })
-
-        if duplicate_phone:
-            return "This phone number belongs to another contact."
-
-    update_document = {
-        "$set": fields
-    }
-
-    if "phone_no" in fields:
-        update_document["$unset"] = {
-            "phone": ""
-        }
-
-    result = contacts_collection.update_one(
-        {"_id": contact["_id"]},
-        update_document
-    )
-
-    if result.modified_count > 0:
-
-        output = "**Contact Updated Successfully**\n\n"
-
-        for key, value in fields.items():
-
-            label = key.replace("_", " ").title()
-
-            output += f"**{label}:** {value}\n\n"
-
-        return output
-
+        update["$unset"] = {"phone": ""}
+    result = contacts_collection.update_one({"employee_id": employee_id, "_id": contact["_id"]}, update)
+    if result.modified_count:
+        return "**Contact Updated Successfully**\n\n" + f"**Employee ID:** {employee_id}\n\n" + "\n\n".join(
+            f"**{key.replace('_', ' ').title()}:** {value}" for key, value in fields.items()
+        )
     return "The contact already contains this information."
 
 
-# =========================================
-# DELETE CONTACT
-# =========================================
-
-def delete_contact(name, phone):
-
-    name = normalize_name(name)
-
+def delete_contact(employee_id, phone):
     try:
+        employee_id = normalize_employee_id(employee_id)
         phone = normalize_phone(phone)
-
+        contact = contacts_collection.find_one({"employee_id": employee_id})
+        if not contact:
+            return "Contact not found."
+        if normalize_phone(get_phone(contact)) != phone:
+            return "The phone number does not match the contact."
     except ValueError as error:
         return str(error)
-
-    contact = contacts_collection.find_one({
-        "name": name
-    })
-
-    if not contact:
-        return "Contact not found."
-
-    try:
-        saved_phone = normalize_phone(
-            get_phone(contact)
-        )
-
-    except ValueError:
-        return "The saved phone number requires verification."
-
-    if saved_phone != phone:
-        return "The phone number does not match the contact."
-
-    result = contacts_collection.delete_one({
-        "_id": contact["_id"]
-    })
-
+    result = contacts_collection.delete_one({"employee_id": employee_id, "_id": contact["_id"]})
     if result.deleted_count:
-
-        return (
-            "**Contact Deleted Successfully**\n\n"
-            f"**Name:** {name.title()}"
-        )
-
+        return f"**Contact Deleted Successfully**\n\n**Contact:** {contact_label(contact)}"
     return "Contact could not be deleted."
 
 
-# =========================================
-# LIST CONTACTS
-# =========================================
-
-def list_contact():
-
-    contacts = list(
-        contacts_collection.find().sort("name", 1)
+def format_contacts(contacts):
+    return "\n\n---\n\n".join(
+        f"**{contact_label(c)}**\n\n**Phone:** {get_phone(c)}"
+        + (f"\n\n**Email:** {c['email']}" if c.get("email") else "")
+        for c in contacts
     )
 
-    if not contacts:
-        return "No contacts found."
 
-    output = "**Your Contacts**\n\n"
+def list_contact():
+    contacts = list(contacts_collection.find().sort("name", 1))
+    return "**Your Contacts**\n\n" + format_contacts(contacts) if contacts else "No contacts found."
 
-    for index, contact in enumerate(contacts, start=1):
-
-        output += (
-            f"**{index}. "
-            f"{contact.get('name', 'Unknown').title()}**\n\n"
-            f"**Phone:** {get_phone(contact)}\n\n"
-        )
-
-        if contact.get("email"):
-            output += f"**Email:** {contact['email']}\n\n"
-
-        output += "---\n\n"
-
-    return output
-
-
-# =========================================
-# SEARCH CONTACT
-# =========================================
 
 def search_contact(query):
-
     query = query.strip()
-
     if not query:
-        return "Please provide a name or phone number."
-
-    pattern = re.escape(query)
-
-    contacts = list(contacts_collection.find({
-        "$or": [
-            {
-                "name": {
-                    "$regex": pattern,
-                    "$options": "i"
-                }
-            },
-            {
-                "phone_no": {
-                    "$regex": pattern
-                }
-            },
-            {
-                "phone": {
-                    "$regex": pattern
-                }
-            }
-        ]
-    }))
-
-    if not contacts:
-        return f"No contacts found matching **{query}**."
-
-    output = f"**{len(contacts)} Contact(s) Found**\n\n"
-
-    for contact in contacts:
-
-        output += (
-            f"**Name:** {contact.get('name', '').title()}\n\n"
-            f"**Phone:** {get_phone(contact)}\n\n"
-            "---\n\n"
-        )
-
-    return output
+        return "Please provide an Employee ID, name, phone number or email."
+    contacts = list(contacts_collection.find({"$or": [
+        {field: {"$regex": re.escape(query), "$options": "i"}}
+        for field in ("employee_id", "name", "phone_no", "phone", "email")
+    ]}))
+    return f"**{len(contacts)} Contact(s) Found**\n\n" + format_contacts(contacts) if contacts else "No matching contacts found."
 
 
 # =========================================
@@ -327,10 +111,12 @@ tools = types.Tool(
 
         types.FunctionDeclaration(
             name="save_contact",
-            description="Save a new contact.",
+            description="Save a new contact with a real, unique Employee ID.",
             parameters_json_schema={
                 "type": "object",
                 "properties": {
+                    "employee_id": {"type": "string"},
+                    "email": {"type": "string"},
                     "name": {
                         "type": "string"
                     },
@@ -338,19 +124,17 @@ tools = types.Tool(
                         "type": "string"
                     }
                 },
-                "required": ["name", "phone"]
+                "required": ["employee_id", "name", "phone"]
             }
         ),
 
         types.FunctionDeclaration(
             name="update_contact",
-            description="Update an existing contact.",
+            description="Update a contact using its Employee ID.",
             parameters_json_schema={
                 "type": "object",
                 "properties": {
-                    "name": {
-                        "type": "string"
-                    },
+                    "employee_id": {"type": "string"},
                     "updated_fields": {
                         "type": "object",
                         "properties": {
@@ -366,7 +150,7 @@ tools = types.Tool(
                         }
                     }
                 },
-                "required": ["name", "updated_fields"]
+                "required": ["employee_id", "updated_fields"]
             }
         ),
 
@@ -375,19 +159,19 @@ tools = types.Tool(
             description=(
                 "Delete a contact only when the user "
                 "explicitly requests deletion and provides "
-                "both the name and phone number."
+                "both the Employee ID and phone number."
             ),
             parameters_json_schema={
                 "type": "object",
                 "properties": {
-                    "name": {
+                    "employee_id": {
                         "type": "string"
                     },
                     "phone": {
                         "type": "string"
                     }
                 },
-                "required": ["name", "phone"]
+                "required": ["employee_id", "phone"]
             }
         ),
 
@@ -402,7 +186,7 @@ tools = types.Tool(
 
         types.FunctionDeclaration(
             name="search_contact",
-            description="Search contacts by name or phone.",
+            description="Search contacts by Employee ID, name, phone or email.",
             parameters_json_schema={
                 "type": "object",
                 "properties": {
@@ -438,7 +222,7 @@ def agentic_contacts(input_list):
                 "a professional contact management assistant. "
                 "Help users save, search, list, update and "
                 "delete contacts. Never invent names or "
-                "phone numbers. Ask for missing information. "
+                "phone numbers or Employee IDs. Ask for missing information. Require Employee ID for saving, updating and deleting contacts; names may be shared. "
                 "Only modify contacts when explicitly requested."
             ),
 
@@ -474,14 +258,14 @@ def agentic_contacts(input_list):
     elif function_name == "update_contact":
 
         return update_contact(
-            name=arguments["name"],
+            employee_id=arguments.get("employee_id"),
             updated_fields=arguments["updated_fields"]
         )
 
     elif function_name == "delete_contact":
 
         return delete_contact(
-            name=arguments["name"],
+            employee_id=arguments.get("employee_id"),
             phone=arguments["phone"]
         )
 

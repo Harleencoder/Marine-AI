@@ -8,11 +8,14 @@ from calleragent import now_ist
 from aiagent_tasks import (
     list_tasks,
     agentic_save,
-    save_task
+    save_task,
+    parse_datetime,
+    PRIORITIES
 )
 
 from analytics import retrieve_tasks
-from database import contacts_collection
+from database import contacts_collection, tasks_collection
+from contact_logic import contact_label
 
 
 # =========================================
@@ -179,7 +182,7 @@ def task_card(task):
 
             <span>
                 Contact:
-                <strong>{field('name').title()}</strong>
+                <strong>{escape(contact_label(task))}</strong>
             </span>
 
             <span>
@@ -258,6 +261,154 @@ def task_card(task):
 
 
 # =========================================
+# MANUAL TASK MANAGEMENT
+# =========================================
+
+TASK_CALL_LOCKS = ["calling", "scheduled", "retry_scheduled", "followup_scheduled",
+                   "awaiting_analysis", "analyzing"]
+
+
+def task_manage_guard(task, deleting=False):
+    """Atomic guard: target one record, protect active/authorized calls."""
+    locked = TASK_CALL_LOCKS + (["opted_out"] if deleting else [])
+    return {
+        "_id": task["_id"],
+        "communication_status": {"$nin": locked},
+        "status": {"$ne": "calling"},
+        "auto_call_enabled": {"$ne": True},
+        # Prevent an editor or confirmation from overwriting newer content.
+        **{field: task.get(field) for field in (
+            "title", "description", "priority", "deadline", "next_call_at",
+            "employee_id", "contact_record_id",
+        )},
+    }
+
+
+def task_manage_locked(task, deleting=False):
+    return (
+        task.get("status") == "calling"
+        or task.get("communication_status") in TASK_CALL_LOCKS
+        or task.get("auto_call_enabled") is True
+        or (deleting and task.get("communication_status") == "opted_out")
+    )
+
+
+def task_edit_fields(task, title, description, priority, deadline_text):
+    title = title.strip()
+    description = description.strip()
+    priority = priority.strip().lower()
+    if not title or not description:
+        raise ValueError("Task title and description are required.")
+    if priority not in PRIORITIES:
+        raise ValueError("Choose a valid priority.")
+    original_deadline = task.get("deadline")
+    original_text = original_deadline.isoformat(sep=" ") if isinstance(original_deadline, datetime) else str(original_deadline or "")
+    if deadline_text.strip() == original_text:
+        deadline = original_deadline  # Keep an unchanged overdue deadline intact.
+    else:
+        try:
+            deadline = parse_datetime(deadline_text.strip())
+        except (ValueError, TypeError) as error:
+            raise ValueError("Enter the deadline as YYYY-MM-DD HH:MM, or leave it blank.") from error
+        if deadline and deadline <= now_ist():
+            raise ValueError("A new deadline must be in the future.")
+        next_call = task.get("next_call_at")
+        if deadline and isinstance(next_call, datetime) and deadline < next_call:
+            raise ValueError("The deadline cannot be before the scheduled call.")
+    return {"title": title, "description": description, "priority": priority, "deadline": deadline}
+
+
+def manage_task_card(task):
+    record_key = str(task["_id"])
+    state_key = "marine_task_manage_action"
+    edit_col, delete_col = st.columns(2)
+    if edit_col.button("Edit task", icon=":material/edit:", width="stretch",
+                       key=f"task_edit_{record_key}"):
+        st.session_state[state_key] = (record_key, "edit", dict(task))
+    if delete_col.button("Delete task", icon=":material/delete:", width="stretch",
+                         key=f"task_delete_{record_key}"):
+        st.session_state[state_key] = (record_key, "delete", dict(task))
+
+    action = st.session_state.get(state_key)
+    if not action or action[0] != record_key:
+        return
+    # Use the record as it appeared when the action was opened.
+    # MongoDB guards reject any relevant changes made in the meantime.
+    latest_task = task
+    task = action[2]
+
+    deleting = action[1] == "delete"
+    if task_manage_locked(latest_task, deleting=deleting):
+        if deleting and latest_task.get("communication_status") == "opted_out":
+            st.warning("This task records a recipient's opt-out. Keep it to preserve their calling preference.")
+        else:
+            st.warning("Wait for active calls/analysis to finish or cancel any scheduled automatic call in AI Calls before changing this task.")
+        if st.button("Close", key=f"task_manage_locked_close_{record_key}"):
+            st.session_state.pop(state_key, None)
+            st.rerun()
+        return
+
+    if not deleting:
+        with st.form(f"task_edit_form_{record_key}"):
+            st.markdown("**Edit task**")
+            st.caption(f"Assigned to: {contact_label(task)} · Channel and call authorization remain unchanged.")
+            title = st.text_input("Task Title", value=str(task.get("title") or ""))
+            description = st.text_area("Task Description", value=str(task.get("description") or ""))
+            priority_choices = [p.title() for p in PRIORITIES]
+            current_priority = str(task.get("priority") or "medium").title()
+            priority = st.selectbox("Priority", priority_choices,
+                                    index=priority_choices.index(current_priority) if current_priority in priority_choices else 1)
+            deadline = task.get("deadline")
+            deadline_value = deadline.isoformat(sep=" ") if isinstance(deadline, datetime) else str(deadline or "")
+            deadline_text = st.text_input("Deadline (optional)", value=deadline_value,
+                                          placeholder="YYYY-MM-DD HH:MM",
+                                          help="Use the local workspace time. Leave blank for no deadline.")
+            save_col, cancel_col = st.columns(2)
+            save = save_col.form_submit_button("Save changes", type="primary", use_container_width=True)
+            cancel = cancel_col.form_submit_button("Cancel", use_container_width=True)
+        if cancel:
+            st.session_state.pop(state_key, None)
+            st.rerun()
+        if save:
+            try:
+                fields = task_edit_fields(task, title, description, priority, deadline_text)
+                result = tasks_collection.update_one(task_manage_guard(task), {"$set": fields})
+            except ValueError as error:
+                st.warning(str(error))
+            except Exception:
+                st.error("Unable to update the task. Check the library before retrying.")
+            else:
+                if not result.matched_count:
+                    st.warning("This task has changed, started a call or is no longer available. Reopen it.")
+                else:
+                    st.session_state["marine_task_manage_notice"] = "Task updated successfully."
+                    st.session_state.pop(state_key, None)
+                    st.rerun()
+        return
+
+    with st.container(border=True):
+        st.warning(f"Delete '{task.get('title') or 'Untitled'}'? Its stored task details and call history will be removed. This cannot be undone.")
+        confirmed = st.checkbox("I confirm deletion of this task.", key=f"task_delete_confirm_{record_key}")
+        confirm_col, cancel_col = st.columns(2)
+        if cancel_col.button("Cancel", width="stretch", key=f"task_delete_cancel_{record_key}"):
+            st.session_state.pop(state_key, None)
+            st.rerun()
+        if confirm_col.button("Confirm delete", type="primary", disabled=not confirmed,
+                              key=f"task_delete_execute_{record_key}", width="stretch"):
+            try:
+                result = tasks_collection.delete_one(task_manage_guard(task, deleting=True))
+            except Exception:
+                st.error("Unable to delete the task. Check the library before retrying.")
+            else:
+                if not result.deleted_count:
+                    st.warning("This task has changed, is protected, or no longer exists. Reopen the library.")
+                else:
+                    st.session_state["marine_task_manage_notice"] = "Task deleted successfully."
+                    st.session_state.pop(state_key, None)
+                    st.rerun()
+
+
+# =========================================
 # MANUAL TASK CREATION
 # =========================================
 
@@ -287,21 +438,9 @@ def manual_task_form():
         st.error("Unable to load saved contacts.")
         return
 
-    contact_names = sorted({
-
-        str(contact.get("name", "")).strip()
-
-        for contact in contacts
-
-        if contact.get("name")
-    })
-
-    if not contact_names:
-
-        st.warning(
-            "Please add a contact before creating a task."
-        )
-
+    contacts_by_id = {c["employee_id"]: c for c in contacts if c.get("employee_id")}
+    if not contacts_by_id:
+        st.warning("Please add a contact with an Employee ID before creating a task.")
         return
 
     with st.container(border=True):
@@ -324,12 +463,12 @@ def manual_task_form():
 
         with col1:
 
-            name = st.selectbox(
+            employee_id = st.selectbox(
                 "Assign To",
-                contact_names,
+                list(contacts_by_id),
                 index=None,
                 placeholder="Select a contact",
-                format_func=lambda value: value.title(),
+                format_func=lambda value: contact_label(contacts_by_id[value]),
                 on_change=reset_authorization,
                 key="manual_task_contact"
             )
@@ -478,7 +617,7 @@ def manual_task_form():
                 st.error("Please enter a description.")
                 return
 
-            if not name:
+            if not employee_id:
 
                 st.error("Please select a contact.")
                 return
@@ -501,7 +640,7 @@ def manual_task_form():
 
                 "description": description,
 
-                "name": name,
+                "employee_id": employee_id,
 
                 "action": action.lower(),
 
@@ -738,6 +877,9 @@ def render_library(tasks):
 
     st.subheader("Task Library")
 
+    if st.session_state.get("marine_task_manage_notice"):
+        st.success(st.session_state.pop("marine_task_manage_notice"))
+
     st.caption(
         "Search, filter and monitor your saved tasks."
     )
@@ -826,7 +968,8 @@ def render_library(tasks):
             for key in [
                 "title",
                 "description",
-                "name"
+                "name",
+                "employee_id"
             ]
 
         ).casefold()
@@ -845,13 +988,47 @@ def render_library(tasks):
 
         st.info("No matching tasks found.")
 
+    registered = None
     for task in filtered:
 
         task_card(task)
+        manage_task_card(task)
+        if (not task.get("employee_id")
+                and display_task_status(task) not in ("completed", "legacy_finished", "calling")
+                and task.get("communication_status") not in ("calling", "analyzing", "awaiting_analysis", "opted_out")):
+            with st.expander("Verify employee for this existing task"):
+                st.caption("Select the actual assignee before making another call. This will not authorize automatic calls.")
+                if registered is None:
+                    try:
+                        registered = {c["employee_id"]: c for c in contacts_collection.find({"employee_id": {"$type": "string", "$ne": ""}})}
+                    except Exception:
+                        st.error("Unable to load contacts.")
+                        registered = {}
+                selected_id = st.selectbox("Employee ID", list(registered),
+                    format_func=lambda value: contact_label(registered[value]), index=None,
+                    key=f"legacy_task_employee_{task['_id']}")
+                confirmed = st.checkbox("I verified this is the original assignee.",
+                    key=f"legacy_task_confirm_{task['_id']}")
+                if st.button("Link verified employee", disabled=not selected_id or not confirmed,
+                             key=f"legacy_task_link_{task['_id']}"):
+                    contact = registered[selected_id]
+                    guard = {"_id": task["_id"], "communication_status": {"$nin": ["calling", "analyzing", "awaiting_analysis", "opted_out"]},
+                             "status": {"$nin": ["calling", "completed"]},
+                             "$or": [{"employee_id": {"$exists": False}}, {"employee_id": None}, {"employee_id": ""}]}
+                    fields = {"employee_id": selected_id, "contact_record_id": contact["_id"], "name": contact["name"],
+                              "auto_call_enabled": False, "next_call_at": None}
+                    # Existing in-progress/finished communication history is preserved.
+                    if task.get("communication_status") in (None, "scheduled", "verification_required", "retry_scheduled", "followup_scheduled"):
+                        fields["communication_status"] = "not_informed" if not task.get("called_at") else "verification_required"
+                    result = tasks_collection.update_one(guard, {"$set": fields})
+                    if result.modified_count:
+                        st.rerun()
+                    else:
+                        st.warning("Task is already linked or cannot be changed in its current communication state.")
 
     st.caption(
-        "Use the AI Task Assistant to update basic "
-        "task details or delete a task by its exact title."
+        "Use Edit task or Delete task on a record to make manual changes. "
+        "The AI Task Assistant remains available."
     )
 
 

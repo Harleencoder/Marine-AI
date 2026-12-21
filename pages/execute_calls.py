@@ -1,15 +1,18 @@
+from contact_logic import contact_label, get_phone, normalize_name, normalize_phone
+from contact_store import resolve_task_contact
 import streamlit as st
 
 from html import escape
-from datetime import datetime
+from datetime import datetime, timedelta, time
 
 from calleragent import (
     execute_pending_calls,
     fetch_conversation_status,
-    now_ist
+    now_ist,
+    next_allowed_time
 )
 
-from database import tasks_collection
+from database import tasks_collection, contacts_collection
 
 
 # =========================================
@@ -51,6 +54,8 @@ def is_eligible(task):
     return (
         task.get("status") == "pending"
 
+        and bool(task.get("employee_id") and task.get("contact_record_id"))
+
         and task.get("action") == "call"
 
         and communication_status(task) == "not_informed"
@@ -74,6 +79,7 @@ def matches_search(task, search):
     text = " ".join([
         str(task.get("title", "")),
         str(task.get("name", "")),
+        str(task.get("employee_id", "")),
         str(task.get("description", ""))
     ]).lower()
 
@@ -151,7 +157,7 @@ def display_call(task, historical=False):
             st.markdown(f"**{title}**")
 
             st.caption(
-                f"Assigned to: {str(name).title()}"
+                f"Assigned to: {contact_label(task)}"
             )
 
         with right:
@@ -284,6 +290,235 @@ def display_call(task, historical=False):
                         ):
 
                             st.write(content)
+
+
+# =========================================
+# MANUAL FOLLOW-UP REVIEW AND AUTHORIZATION
+# =========================================
+
+OPEN_FOLLOWUP_STATUSES = ("pending", "assigned", "in_progress")
+BLOCKED_FOLLOWUP_OUTCOMES = ("opt_out", "opted_out", "declined", "completed")
+
+
+def followup_review_blocker(task):
+    """Only a finished conversation on an open task may be re-authorized."""
+    if task.get("action") != "call" or task.get("communication_status") != "verification_required":
+        return "This call is no longer awaiting verification."
+    if task.get("status") not in OPEN_FOLLOWUP_STATUSES or task.get("analysis_outcome") in BLOCKED_FOLLOWUP_OUTCOMES:
+        return "Completed, declined and opted-out tasks cannot be scheduled for follow-up."
+    if not task.get("employee_id") or task.get("contact_record_id") is None:
+        return "Verify the employee in Delegate Tasks → Task Library before scheduling."
+    if task.get("auto_call_enabled") or task.get("next_call_at"):
+        return "An automatic call may already be authorized or planned. Review its status first."
+    if not task.get("called_at"):
+        return "No previous call is recorded. This task is not eligible for a follow-up."
+
+    conversation_id = task.get("conversation_id")
+    last_analyzed = task.get("last_analyzed_conversation_id")
+    transcript = task.get("transcript") or []
+    prior_recipient_turn = any(
+        isinstance(turn, dict) and turn.get("role") == "user"
+        and str(turn.get("message") or "").strip() for turn in transcript
+    )
+    error = str(task.get("error") or "").lower()
+    if any(reason in error for reason in (
+        "provider outcome unresolved", "verify provider before retrying",
+        "interrupted operation", "call outcome uncertain",
+    )):
+        return "The previous provider call or analysis is unresolved. Verify its final outcome before authorizing any new follow-up."
+
+    # A current-conversation analysis is strong evidence the previous call
+    # finished. The second branch supports legacy analyzed records.
+    analyzed_current = bool(conversation_id and last_analyzed == conversation_id)
+    legacy_analyzed = bool(
+        (not last_analyzed or not conversation_id)
+        and task.get("analysis_outcome") in ("acknowledged", "in_progress", "callback_requested", "unclear")
+        and task.get("call_summary")
+        and (task.get("call_ended_at") or prior_recipient_turn)
+    )
+    if not (analyzed_current or legacy_analyzed):
+        return "No confirmed finished and analyzed conversation is available. Review the previous call before scheduling another."
+    return None
+
+
+def followup_contact(task):
+    """Resolve the immutable contact link and honor both current and legacy opt-outs."""
+    contact = resolve_task_contact(contacts_collection, task)
+    if not contact:
+        raise ValueError("The assigned contact is missing or its Employee ID needs verification.")
+    if contact.get("call_opt_out"):
+        raise ValueError("This recipient has opted out of AI calls.")
+    names = list({normalize_name(task.get("name")), normalize_name(contact.get("name"))} - {""})
+    opt_out = tasks_collection.find_one({
+        "communication_status": "opted_out",
+        "$or": [
+            {"employee_id": task["employee_id"]},
+            {"employee_id": {"$in": [None, ""]}, "name": {"$in": names}},
+        ],
+    })
+    if opt_out:
+        raise ValueError("This recipient has an existing call opt-out.")
+    phone = normalize_phone(get_phone(contact))
+    return contact, phone
+
+
+def validate_review_followup_time(value):
+    if not isinstance(value, datetime):
+        raise ValueError("Choose a valid follow-up date and time.")
+    if value <= now_ist():
+        raise ValueError("The follow-up time must be in the future.")
+    if next_allowed_time(value) != value:
+        raise ValueError("Choose a follow-up time between 9 AM and before 8 PM (IST).")
+    return value
+
+
+def followup_review_guard(task):
+    """Reject stale approvals and repeated scheduling of the same task."""
+    return {
+        "_id": task["_id"],
+        "action": "call",
+        "communication_status": "verification_required",
+        "status": task.get("status"),
+        "auto_call_enabled": {"$ne": True},
+        **{field: task.get(field) for field in (
+            "employee_id", "contact_record_id", "conversation_id",
+            "called_at", "call_ended_at", "last_analyzed_conversation_id",
+            "analysis_outcome", "next_call_at", "error", "followup_at", "followup_consent",
+            "title", "description",
+        )},
+    }
+
+
+def schedule_reviewed_followup(task, expected_phone, callback_at, consent, authorization):
+    """Schedule only; the live scheduler handles the eventual outbound call."""
+    if consent is not True or authorization is not True:
+        raise ValueError("Confirm recipient consent for the exact time and authorize the automatic follow-up.")
+    callback_at = validate_review_followup_time(callback_at)
+    blocker = followup_review_blocker(task)
+    if blocker:
+        raise ValueError(blocker)
+    guard = followup_review_guard(task)
+    latest = tasks_collection.find_one(guard)
+    if not latest:
+        raise ValueError("The task changed after review. Open the review again before scheduling.")
+    blocker = followup_review_blocker(latest)
+    if blocker:
+        raise ValueError(blocker)
+    _, current_phone = followup_contact(latest)
+    if current_phone != expected_phone:
+        raise ValueError("The contact's phone changed during review. Reopen the review and confirm the recipient again.")
+
+    reviewed_at = now_ist()
+    if callback_at <= reviewed_at:
+        raise ValueError("The chosen time is no longer in the future. Choose a new time.")
+    review = {
+        "reviewed_at": reviewed_at,
+        "employee_id": latest["employee_id"],
+        "previous_followup_at": latest.get("followup_at"),
+        "previous_followup_consent": latest.get("followup_consent"),
+        "previous_error": latest.get("error"),
+        "previous_conversation_id": latest.get("conversation_id"),
+        "scheduled_at": callback_at,
+        "recipient_consent_confirmed": True,
+        "auto_call_authorized": True,
+    }
+    result = tasks_collection.update_one(
+        guard,
+        {
+            "$set": {
+                "communication_status": "followup_scheduled",
+                "next_call_at": callback_at,
+                "followup_at": callback_at,
+                "followup_consent": True,
+                "auto_call_enabled": True,
+                "call_type": "followup",
+                "retry_count": 0,
+                "error": None,
+            },
+            "$push": {"followup_review_history": review},
+        },
+    )
+    if not result.modified_count:
+        raise ValueError("The task changed during scheduling. Review the queue before trying again.")
+    return callback_at
+
+
+def render_followup_review(task):
+    if communication_status(task) != "verification_required":
+        return
+
+    record_key = str(task["_id"])
+    review_key = "marine_followup_review"
+    blocker = followup_review_blocker(task)
+    if blocker:
+        st.caption(blocker)
+        return
+
+    if st.button("Review & Schedule Follow-up", icon=":material/event_repeat:",
+                 width="stretch", key=f"review_followup_{record_key}"):
+        st.session_state.pop(review_key, None)
+        try:
+            contact, phone = followup_contact(task)
+        except ValueError as error:
+            st.warning(str(error))
+        except Exception:
+            st.error("Unable to verify the recipient. Check the contact directory before retrying.")
+        else:
+            st.session_state[review_key] = {
+                "record_key": record_key, "task": dict(task),
+                "phone": phone, "label": contact_label(contact),
+            }
+
+    review = st.session_state.get(review_key)
+    if not review or review["record_key"] != record_key:
+        return
+
+    snapshot = review["task"]
+    now = now_ist()
+    previous = snapshot.get("followup_at")
+    if (isinstance(previous, datetime) and previous > now
+            and next_allowed_time(previous) == previous):
+        default_time = previous
+    else:
+        default_time = datetime.combine(now.date() + timedelta(days=1), time(10, 0))
+
+    with st.container(border=True):
+        st.markdown("**Review and authorize follow-up**")
+        st.caption(f"Recipient: {review['label']} · {review['phone']}")
+        if previous:
+            st.caption("Previously agreed time: " + format_date(previous))
+        st.info("Choose a time the recipient has explicitly agreed to. A previous agreement is not consent for a different time.")
+        with st.form(f"review_followup_form_{record_key}"):
+            date_col, time_col = st.columns(2)
+            day = date_col.date_input("Follow-up date", value=default_time.date(), min_value=now.date())
+            at = time_col.time_input("Follow-up time (IST)", value=default_time.time().replace(second=0, microsecond=0), step=60)
+            consent = st.checkbox("I confirm the recipient explicitly agreed to receive an AI follow-up call at this exact date and time.")
+            authorization = st.checkbox("I authorize this scheduled call, up to two missed-call retries and subsequent explicitly agreed follow-ups.")
+            st.caption("Scheduling does not call immediately. The live scheduler must be running at the agreed time.")
+            schedule_col, cancel_col = st.columns(2)
+            schedule = schedule_col.form_submit_button("Schedule follow-up", type="primary", use_container_width=True)
+            cancel = cancel_col.form_submit_button("Cancel", use_container_width=True)
+        if cancel:
+            st.session_state.pop(review_key, None)
+            st.rerun()
+        if schedule:
+            try:
+                if day is None or at is None:
+                    raise ValueError("Choose a follow-up date and time.")
+                scheduled_at = schedule_reviewed_followup(
+                    snapshot, review["phone"], datetime.combine(day, at), consent, authorization
+                )
+            except ValueError as error:
+                st.warning(str(error))
+            except Exception:
+                st.error("Unable to schedule the follow-up. Check Upcoming Calls before retrying.")
+            else:
+                st.session_state["marine_review_followup_notice"] = (
+                    "Follow-up scheduled for " + format_date(scheduled_at)
+                    + ". Review it in Upcoming Calls."
+                )
+                st.session_state.pop(review_key, None)
+                st.rerun()
 
 
 # =========================================
@@ -638,6 +873,9 @@ def render_call_queue(tasks):
 
     st.subheader("Pending & Active Calls")
 
+    if st.session_state.get("marine_review_followup_notice"):
+        st.success(st.session_state.pop("marine_review_followup_notice"))
+
     st.caption(f"{len(queue)} calls found")
 
     if not queue:
@@ -660,6 +898,7 @@ def render_call_queue(tasks):
             )
 
         display_call(task)
+        render_followup_review(task)
 
 
 # =========================================
@@ -711,6 +950,11 @@ def render_upcoming_calls(tasks):
         if task.get("auto_call_enabled"):
 
             st.caption("Automatic calling authorized")
+            reviews = task.get("followup_review_history") or []
+            if (communication_status(task) == "followup_scheduled"
+                    and reviews and reviews[-1].get("scheduled_at") == task.get("next_call_at")
+                    and (not task.get("analyzed_at") or reviews[-1].get("reviewed_at") >= task.get("analyzed_at"))):
+                st.caption("Follow-up authorized through manual review.")
 
         else:
 
@@ -785,7 +1029,7 @@ def render_history(tasks):
                     history.append(task)
                     seen.add(entry["conversation_id"])
                 continue
-            record = {k: task.get(k) for k in ("title", "name", "description", "priority")}
+            record = {k: task.get(k) for k in ("title", "name", "employee_id", "description", "priority")}
             record.update(entry)
             record["next_call_at"] = None
             record["followup_at"] = entry.get("followup_at") if entry.get("followup_consent") is True else None

@@ -7,6 +7,7 @@ from bson import ObjectId
 from pymongo import ReturnDocument
 
 from database import tasks_collection, contacts_collection
+from contact_store import resolve_task_contact
 from config import (
     elevenlabs_client,
     ELEVENLABS_AGENT_ID,
@@ -259,19 +260,20 @@ def execute_pending_calls(
             str(task.get('name', '')).lower().split()
         )
 
-        contact = contacts_collection.find_one({
-            'name': name
-        })
-
+        contact = resolve_task_contact(contacts_collection, task)
+        employee_id = task.get('employee_id')
         phone = (
-            contact.get('phone_no')
-            or contact.get('phone')
+            contact.get('phone_no') or contact.get('phone')
         ) if contact else None
-
+        # Preserve legacy opt-outs conservatively when the old record had no ID.
+        # Do not transfer a verified opt-out to a different employee with the same name.
         opted_out = tasks_collection.find_one({
-            'name': name,
-            'communication_status': 'opted_out'
-        })
+            'communication_status': 'opted_out',
+            '$or': [
+                {'employee_id': employee_id},
+                {'employee_id': {'$in': [None, '']}, 'name': name}
+            ]
+        }) if employee_id else None
 
         if (
             not phone
@@ -279,7 +281,7 @@ def execute_pending_calls(
             or opted_out
         ):
 
-            error = 'Contact unavailable or opted out.'
+            error = ('Contact unavailable, Employee ID verification required, or opted out.')
 
             tasks_collection.update_one(
                 guard,
@@ -296,6 +298,7 @@ def execute_pending_calls(
             results.append(f'{title}: {error}')
             continue
 
+        name = ' '.join(str(contact.get('name', name)).lower().split())
         call_type = task.get('call_type', 'notify')
 
         summary = (

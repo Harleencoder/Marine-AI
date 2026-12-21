@@ -1,3 +1,4 @@
+from contact_logic import contact_label
 import streamlit as st
 import plotly.graph_objects as go
 import base64
@@ -710,7 +711,7 @@ def predictive_panel():
         with st.container(border=True):
             st.subheader('Upcoming Follow-ups')
             if data['followups']:
-                st.dataframe([{'Task': t.get('title'), 'Assignee': t.get('name'), 'Scheduled for': t.get('next_call_at')} for t in data['followups']], hide_index=True, width='stretch')
+                st.dataframe([{'Task': t.get('title'), 'Assignee': contact_label(t), 'Scheduled for': t.get('next_call_at')} for t in data['followups']], hide_index=True, width='stretch')
             else:
                 st.caption('No authorized follow-ups queued.')
     with st.container(border=True):

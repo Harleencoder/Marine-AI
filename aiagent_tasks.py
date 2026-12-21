@@ -1,4 +1,6 @@
-from database import tasks_collection
+from database import tasks_collection, contacts_collection
+from contact_store import resolve_assignee
+from contact_logic import contact_label
 from analytics import retrieve_tasks
 from config import gemini_client, GEMINI_MODEL
 from google.genai import types
@@ -53,12 +55,19 @@ def save_task(task, *, authorize_call=False, call_now=False):
 
     title = str(task.get("title", "")).strip()
     description = str(task.get("description", "")).strip()
-    name = str(task.get("name", "")).strip().lower()
+    name = str(task.get("name") or "").strip().lower()
     action = str(task.get("action", "call")).lower()
     priority = str(task.get("priority", "medium")).lower()
 
-    if not title or not description or not name:
+    if not title or not description:
         return "Please provide all required task details."
+
+    try:
+        contact = resolve_assignee(contacts_collection, employee_id=task.get("employee_id"), name=name)
+    except ValueError as error:
+        return str(error)
+    name = contact["name"]
+    employee_id = contact["employee_id"]
 
     if action not in ACTIONS:
         return "Invalid action."
@@ -112,6 +121,10 @@ def save_task(task, *, authorize_call=False, call_now=False):
         "description": description,
 
         "name": name,
+
+        "employee_id": employee_id,
+
+        "contact_record_id": contact["_id"],
 
         "action": action,
 
@@ -171,7 +184,7 @@ def save_task(task, *, authorize_call=False, call_now=False):
 **Task Saved Successfully**
 
 - **Title:** {title}
-- **Assigned to:** {name.title()}
+- **Assigned to:** {contact_label(contact)}
 - **Description:** {description}
 - **Action:** {action.title()}
 - **Priority:** {priority.title()}
@@ -335,7 +348,7 @@ def format_tasks(tasks):
         output += (
             f"**{index}. {task.get('title', 'Untitled')}**\n\n"
 
-            f"- Assigned to: {task.get('name', 'N/A')}\n"
+            f"- Assigned to: {contact_label(task)}\n"
 
             f"- Action: {task.get('action', 'N/A')}\n"
 
@@ -488,7 +501,7 @@ tools = [
 
         name="save_task",
 
-        description="Create a new task.",
+        description="Create a new task for a contact identified by their name or explicitly supplied Employee ID; the system checks name ambiguity.",
 
         parameters_json_schema={
 
@@ -500,7 +513,15 @@ tools = [
 
                 "description": string_field,
 
-                "name": string_field,
+                "name": {
+                    "type": "string",
+                    "description": "The employee's actual full name, e.g. Test Rahul. Use this field when the user gives a name."
+                },
+
+                "employee_id": {
+                    "type": "string",
+                    "description": "Only an actual Employee ID explicitly supplied by the user, e.g. TEST002. Omit this field when only a person's name is supplied. Never put the person's name here."
+                },
 
                 "action": {
                     "type": "string",
@@ -526,7 +547,6 @@ tools = [
             "required": [
                 "title",
                 "description",
-                "name",
                 "action"
             ]
         }
@@ -649,6 +669,9 @@ Current local date and time:
 Rules:
 
 - Create tasks only when requested.
+- Put a person's name in the name field, never in employee_id. If the user supplies only a name, omit employee_id entirely. For example, "Assign Test Rahul to prepare a report" means name="Test Rahul" and no employee_id.
+- Include employee_id only when the user explicitly supplies an actual ID. For example, "Assign employee TEST002" means employee_id="TEST002". If they supply both the name and ID, include both.
+- Never invent IDs or choose between duplicate names. Let the tool check whether a name matches multiple contacts; do not guess.
 - Use medium priority unless specified.
 - Convert explicitly provided dates and times
   into ISO format: YYYY-MM-DDTHH:MM:SS.

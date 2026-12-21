@@ -61,13 +61,13 @@ class DBHelper:
 # kind of extra function to save contacts
 
 def save_contacts():
-    file = open("contacts.json",'r')
-    contacts = file.read()
-    contacts_dictionary = json.loads(contacts)
-    print(contacts_dictionary,type(contacts_dictionary))
-    # Capture list of Contacts from JSON
-    contacts_to_save = contacts_dictionary['contacts']
-    db = DBHelper()
-    db.select_collection('Contacts')
-    db.save_many(contacts_to_save)
-    print("Contacts Saved Successfully")
+    """Import JSON contacts through the same Employee ID validation as the UI."""
+    from contact_store import insert_contact
+
+    with open("contacts.json", encoding="utf-8") as file:
+        contacts_to_save = json.load(file)["contacts"]
+    for contact in contacts_to_save:
+        try:
+            insert_contact(contacts_collection, contact)
+        except ValueError as error:
+            print("Contact skipped:", error)

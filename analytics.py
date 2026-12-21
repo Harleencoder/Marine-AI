@@ -3,6 +3,7 @@ from __future__ import annotations
 from datetime import datetime, timedelta
 from database import contacts_collection, tasks_collection
 from calleragent import now_ist
+from contact_logic import task_contact_counts, contact_label
 
 
 def _count_tasks(filter_query):
@@ -71,13 +72,10 @@ def count_total_calls(): return count_call_tasks()  # Compatibility: call-task c
 
 
 def contact_insights():
-    contacts = list(contacts_collection.find({}, {'name': 1}))
-    tasks = list(tasks_collection.find({}, {'name': 1}))
-    def names(records):
-        return {' '.join(str(r['name']).lower().split()) for r in records if r.get('name')}
-    contact_names, assigned_names = names(contacts), names(tasks)
-    missing = assigned_names - contact_names
-    return {'total_contacts': len(contacts), 'assigned_contacts': len(contact_names & assigned_names), 'unassigned_contacts': len(contact_names - assigned_names), 'missing_contact_names': sorted(missing), 'missing_contacts_count': len(missing)}
+    contacts = list(contacts_collection.find({}, {'name': 1, 'employee_id': 1}))
+    tasks = list(tasks_collection.find({}, {'name': 1, 'employee_id': 1, 'contact_record_id': 1}))
+    counts, missing = task_contact_counts(contacts, tasks)
+    return {'total_contacts': len(contacts), 'assigned_contacts': len(counts), 'unassigned_contacts': len(contacts) - len(counts), 'missing_contact_names': sorted(missing), 'missing_contacts_count': len(missing)}
 
 
 def _date_query(field, start, end):
@@ -136,7 +134,7 @@ def dashboard_stats():
 def predictive_insights():
     """Read-only assessment of recorded commitments, not a prediction model."""
     now = now_ist()
-    active = list(tasks_collection.find({'status': {'$in': ['pending', 'assigned', 'in_progress']}}, {'title': 1, 'name': 1, 'deadline': 1, 'expected_completion_at': 1, 'communication_status': 1, 'priority': 1, 'status': 1}))
+    active = list(tasks_collection.find({'status': {'$in': ['pending', 'assigned', 'in_progress']}}, {'title': 1, 'name': 1, 'employee_id': 1, 'deadline': 1, 'expected_completion_at': 1, 'communication_status': 1, 'priority': 1, 'status': 1}))
     commitments, attention = [], []
     counts = dict(at_risk=0, on_track=0, overdue=0, not_assessed=0)
     for task in active:
@@ -144,7 +142,7 @@ def predictive_insights():
         known = isinstance(deadline, datetime) and isinstance(expected, datetime)
         risk = 'Overdue' if isinstance(deadline, datetime) and deadline < now else ('At risk' if known and expected > deadline else 'On track' if known else 'Not assessed')
         counts[risk.lower().replace(' ', '_')] += 1
-        row = {'Task': task.get('title', 'Untitled'), 'Assignee': task.get('name', ''), 'Deadline': deadline, 'Expected completion': expected, 'Health': risk}
+        row = {'Task': task.get('title', 'Untitled'), 'Assignee': contact_label(task), 'Deadline': deadline, 'Expected completion': expected, 'Health': risk}
         if isinstance(expected, datetime):
             commitments.append(row)
         reasons = []
@@ -153,6 +151,6 @@ def predictive_insights():
         if task.get('communication_status') in ('verification_required', 'failed', 'no_answer'): reasons.append('Communication needs review')
         if reasons: attention.append({'Task': row['Task'], 'Assignee': row['Assignee'], 'Attention': '; '.join(reasons)})
     commitments.sort(key=lambda row: row['Expected completion'])
-    followups = list(tasks_collection.find(_and(_upcoming(), {'communication_status': 'followup_scheduled'}), {'title': 1, 'name': 1, 'next_call_at': 1}).sort('next_call_at', 1))
-    recent = list(tasks_collection.find({'call_summary': {'$type': 'string', '$ne': ''}}, {'title': 1, 'name': 1, 'call_summary': 1, 'called_at': 1, 'status': 1}).sort('called_at', -1).limit(5))
+    followups = list(tasks_collection.find(_and(_upcoming(), {'communication_status': 'followup_scheduled'}), {'title': 1, 'name': 1, 'employee_id': 1, 'next_call_at': 1}).sort('next_call_at', 1))
+    recent = list(tasks_collection.find({'call_summary': {'$type': 'string', '$ne': ''}}, {'title': 1, 'name': 1, 'employee_id': 1, 'call_summary': 1, 'called_at': 1, 'status': 1}).sort('called_at', -1).limit(5))
     return {**counts, 'known_commitments': len(commitments), 'commitments': commitments, 'attention': attention, 'followups': followups, 'recent': recent}

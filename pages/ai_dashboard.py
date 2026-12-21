@@ -1,3 +1,4 @@
+from contact_logic import contact_label
 import streamlit as st
 from html import escape
 
@@ -83,7 +84,7 @@ def network_summary():
     stats = contact_insights()
 
     missing_names = ", ".join(
-        name.title()
+        name
         for name in stats["missing_contact_names"]
     )
 
@@ -129,7 +130,7 @@ def pending_summary():
 
         output += (
             f"**{index}. {task.get('title', 'Untitled')}**\n\n"
-            f"- Assigned to: {task.get('name', 'Unknown')}\n"
+            f"- Assigned to: {contact_label(task)}\n"
             f"- Channel: {task.get('action', 'Unknown')}\n"
             f"- Description: {task.get('description', 'N/A')}\n"
             f"- Status: Pending\n\n"
