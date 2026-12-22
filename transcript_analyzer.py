@@ -2,7 +2,7 @@ import json
 import re
 import time
 
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from google.genai import types
 from pymongo import ReturnDocument
@@ -16,6 +16,76 @@ from zoneinfo import ZoneInfo
 # =========================================
 # TRANSCRIPT ANALYSIS
 # =========================================
+
+def contextual_followup_time(task, turns, index):
+    """Recognize a precise time-only confirmation in a callback exchange.
+
+    A bare yes is usable here only after a direct callback request and an
+    immediately following question proposing an exact replacement date/time.
+    """
+    if index < 2 or index >= len(turns):
+        return None
+    request, question, reply = turns[index-2:index+1]
+    if (request.get("role"), question.get("role"), reply.get("role")) != ("user", "agent", "user"):
+        return None
+    requested = str(request.get("message") or "").casefold()
+    if not re.search(r"\b(?:call me|call back|call me back|phone me)\b", requested):
+        return None
+    if re.search(r"\b(?:stop|never|no|not)\b|don['’]t", requested):
+        return None
+    answer = re.sub(r"[^\w\s]", "", str(reply.get("message") or "").casefold()).strip()
+    if answer not in {"yes", "yeah", "sure", "yes please", "haan", "hanji", "हाँ", "ਹਾਂ"}:
+        return None
+
+    # Parse the actual offered replacement time, not an earlier rejected time.
+    q = str(question.get("message") or "").casefold()
+    proposal = re.search(
+        r"\b(?:would|does)\s+([a-z0-9: ]+?)\s+"
+        r"([ap]\.?m\.?)\s+(today|tomorrow)\s+"
+        r"(?:work for you|be suitable(?: for you)?|be okay(?: for you)?|suit you)\s*\?",
+        q,
+    )
+    if not proposal:
+        return None
+    clock, meridiem, day = proposal.groups()
+    clock = clock.strip()
+    numeric = re.fullmatch(r"(\d{1,2})(?:[: ](\d{2}))?", clock)
+    if numeric:
+        hour = int(numeric.group(1))
+        minute = int(numeric.group(2) or 0)
+    else:
+        words = clock.split()
+        hours = {word: number for number, word in enumerate(
+            ("zero", "one", "two", "three", "four", "five", "six", "seven",
+             "eight", "nine", "ten", "eleven", "twelve")
+        )}
+        ones = {k: v for k, v in hours.items() if 0 <= v <= 9}
+        minutes = {"ten": 10, "eleven": 11, "twelve": 12, "thirteen": 13,
+                   "fourteen": 14, "fifteen": 15, "sixteen": 16,
+                   "seventeen": 17, "eighteen": 18, "nineteen": 19,
+                   "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50}
+        hour = hours.get(words[0]) if words else None
+        tail = words[1:]
+        if not tail:
+            minute = 0
+        elif len(tail) == 1:
+            minute = minutes.get(tail[0], ones.get(tail[0]))
+        elif len(tail) == 2 and tail[0] in {"oh", "zero"}:
+            minute = ones.get(tail[1])
+        elif len(tail) == 2 and tail[0] in {"twenty", "thirty", "forty", "fifty"} and tail[1] in ones:
+            minute = minutes[tail[0]] + ones[tail[1]]
+        else:
+            return None
+    if hour is None or minute is None or not 1 <= hour <= 12 or not 0 <= minute <= 59:
+        return None
+    reference = parse_local_time(task.get("called_at") or task.get("call_ended_at"))
+    if reference is None:
+        return None
+    if day == "tomorrow":
+        reference += timedelta(days=1)
+    hour = (hour % 12) + (12 if meridiem.startswith("p") else 0)
+    return reference.replace(hour=hour, minute=minute, second=0, microsecond=0)
+
 
 def has_followup_evidence(task, analysis):
     """Conservative evidence gate; ambiguous replies require manual review."""
@@ -32,6 +102,24 @@ def has_followup_evidence(task, analysis):
         return False
     if analysis.get("followup_consent") is not True:
         return False
+    # A negotiated alternative supersedes the earlier request. Validate its
+    # exact time against the extracted value, and reject a superseded turn.
+    contextual = [
+        (i, value) for i in range(index, len(turns))
+        if (value := contextual_followup_time(task, turns, i)) is not None
+    ]
+    if contextual:
+        latest_index, agreed = contextual[-1]
+        if latest_index != index:
+            return False
+        # A later substantive response could revise or revoke the agreement.
+        for later in turns[index+1:]:
+            if later.get("role") == "user":
+                later_text = re.sub(r"[^\w\s]", "", str(later.get("message") or "").casefold()).strip()
+                if later_text not in {"", "thanks", "thank you", "bye", "goodbye"}:
+                    return False
+        return parse_local_time(analysis.get("followup_at")) == agreed
+
     # A direct request must mention a call; a short affirmative must
     # immediately follow an explicit callback question, not an announcement.
     call_words = r"\b(call|callback|follow[ -]?up|phone|fon|फोन|कॉल|ਫੋਨ|ਕਾਲ)\b"
@@ -167,6 +255,13 @@ Rules:
     Return the zero-based recipient turn index as followup_evidence_index.
     An agent announcement followed by thanks, silence, or goodbye is NOT consent.
     A yes to task acceptance or a completion question is NOT callback consent.
+    If the recipient requests a callback time and the agent immediately asks
+    whether a different exact date and time works, an explicit yes to that
+    replacement is callback consent even when the question omits the word
+    "call". Use the final agreed time and the final yes turn as evidence,
+    not the earlier superseded request. Example: "Call me at nine thirty
+    instead." Agent: "Would ten thirty AM today work for you?" Recipient:
+    "Yes." Extract today at 10:30 AM and point to that final yes.
     If uncertain, return false, null evidence and null followup_at.
     Do not claim a call was scheduled or saved. Describe only actual statements.
     Example: recipient promises 8 PM, agent announces a call at 8 PM,
