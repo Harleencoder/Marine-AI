@@ -338,6 +338,28 @@ def execute_pending_calls(
 
         try:
 
+            # Supply the voice agent with the actual local clock at call
+            # initiation. The backend still validates the agreed time.
+            local_now = now_ist()
+            summary += (
+                '\nCurrent date and time at call initiation: '
+                + local_now.strftime('%A, %d %B %Y at %I:%M:%S %p')
+                + ' IST (Asia/Kolkata, UTC+05:30).'
+                '\nUse this Indian Standard Time date and clock as the '
+                'reference for today, tomorrow and requested times. '
+                'Do not use a different timezone or an assumed current time. '
+                'Do not tell the recipient a time has already passed unless '
+                'the time and date clearly precede this reference. '
+                'If AM/PM or the requested date is ambiguous, ask for '
+                'clarification. If the requested time is close to the '
+                'current time, record the preference for backend validation '
+                'rather than claiming it has passed. '
+                'Confirm the exact date and time of an agreed follow-up. '
+                'Calls are permitted from 9 AM until before 8 PM IST. '
+                'An agreed time is a preference subject to backend validation '
+                'and authorization; do not claim that a call has been scheduled.'
+            )
+
             print('[Marine] Initiating outbound call...')
 
             response = (
