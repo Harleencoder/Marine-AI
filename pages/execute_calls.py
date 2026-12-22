@@ -297,13 +297,14 @@ def display_call(task, historical=False):
 # =========================================
 
 OPEN_FOLLOWUP_STATUSES = ("pending", "assigned", "in_progress")
+REVIEWABLE_COMMUNICATION_STATUSES = ("verification_required", "informed")
 BLOCKED_FOLLOWUP_OUTCOMES = ("opt_out", "opted_out", "declined", "completed")
 
 
 def followup_review_blocker(task):
     """Only a finished conversation on an open task may be re-authorized."""
-    if task.get("action") != "call" or task.get("communication_status") != "verification_required":
-        return "This call is no longer awaiting verification."
+    if task.get("action") != "call" or task.get("communication_status") not in REVIEWABLE_COMMUNICATION_STATUSES:
+        return "This call is not eligible for a new follow-up review."
     if task.get("status") not in OPEN_FOLLOWUP_STATUSES or task.get("analysis_outcome") in BLOCKED_FOLLOWUP_OUTCOMES:
         return "Completed, declined and opted-out tasks cannot be scheduled for follow-up."
     if not task.get("employee_id") or task.get("contact_record_id") is None:
@@ -377,7 +378,7 @@ def followup_review_guard(task):
     return {
         "_id": task["_id"],
         "action": "call",
-        "communication_status": "verification_required",
+        "communication_status": task.get("communication_status"),
         "status": task.get("status"),
         "auto_call_enabled": {"$ne": True},
         **{field: task.get(field) for field in (
@@ -444,7 +445,7 @@ def schedule_reviewed_followup(task, expected_phone, callback_at, consent, autho
 
 
 def render_followup_review(task):
-    if communication_status(task) != "verification_required":
+    if communication_status(task) not in REVIEWABLE_COMMUNICATION_STATUSES:
         return
 
     record_key = str(task["_id"])
@@ -1092,6 +1093,13 @@ def render_history(tasks):
     for task in history:
 
         display_call(task, historical=True)
+        # An informed, still-open task can receive a newly agreed follow-up.
+        # Render the controls only for the current task document, never an
+        # old historical call record or a verification card in the queue.
+        if (communication_status(task) == "informed"
+                and any(task is current_task for current_task in tasks)
+                and not followup_review_blocker(task)):
+            render_followup_review(task)
 
 
 # =========================================
